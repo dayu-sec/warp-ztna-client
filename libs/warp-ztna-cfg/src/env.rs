@@ -88,6 +88,7 @@ pub struct NetBirdManagedNaming {
     pub policy_prefix: String,
     pub peer_group_prefix: String,
     pub process_posture_check_name: String,
+    pub orch_token_prefix: String,
 }
 
 impl NetBirdManagedNaming {
@@ -113,6 +114,7 @@ impl NetBirdManagedNaming {
             policy_prefix: format!("{base_prefix}-pol-"),
             peer_group_prefix: format!("{base_prefix}-pg-"),
             process_posture_check_name: format!("{base_prefix}-process-check"),
+            orch_token_prefix: format!("{base_prefix}-orch-token-"),
         })
     }
 }
@@ -955,6 +957,7 @@ mod tests {
         assert_eq!(naming.policy_prefix, "corp-warp-pol-");
         assert_eq!(naming.peer_group_prefix, "corp-warp-pg-");
         assert_eq!(naming.process_posture_check_name, "corp-warp-process-check");
+        assert_eq!(naming.orch_token_prefix, "corp-warp-orch-token-");
     }
 
     #[test]
