@@ -64,6 +64,8 @@ pub const DEFAULT_STEP_CA_PROVISIONER_NAME: &str = "warp-ztna-ssh-ca";
 
 pub const DEFAULT_DINGTALK_BRIDGE_BIND_ADDR: &str = "0.0.0.0:8080";
 
+pub const DEFAULT_WECOM_BRIDGE_BIND_ADDR: &str = "0.0.0.0:8080";
+
 pub const DEFAULT_OIDC_CLIENT_ID: &str = "keycloak-dingtalk-broker";
 
 pub const DEFAULT_OIDC_CODE_TTL_SECONDS: u64 = 300;
@@ -76,6 +78,9 @@ pub const DEFAULT_DINGTALK_LOGIN_SCOPE: &str = "openid corpid Contact.User.Read"
 pub const DEFAULT_NETBIRD_MANAGED_PREFIX: &str = "warp-ztna";
 
 pub const IDENTITY_SOURCE_PROVIDER_DINGTALK: &str = "dingtalk";
+pub const IDENTITY_SOURCE_PROVIDER_WECOM: &str = "wecom";
+pub const DEFAULT_WECOM_OIDC_CLIENT_ID: &str = "keycloak-wecom-broker";
+pub const DEFAULT_WECOM_LOGIN_SCOPE: &str = "snsapi_base";
 
 /// Derived names used to identify and create `NetBird` entities owned by this Warp instance.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -214,6 +219,12 @@ pub struct MigrationConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct BridgeRuntimeConfig {
+    pub orch_url: String,
+    pub token: SecretString,
+}
+
+#[derive(Debug, Clone)]
 pub struct DingTalkBridgeConfig {
     pub bind_addr: SocketAddr,
     pub shutdown: ShutdownConfig,
@@ -227,6 +238,25 @@ pub struct DingTalkBridgeConfig {
     pub dingtalk_client_secret: SecretString,
     pub dingtalk_dept_ids: Vec<String>,
     pub dingtalk_login_scope: String,
+    pub runtime: Option<BridgeRuntimeConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WeComBridgeConfig {
+    pub bind_addr: SocketAddr,
+    pub shutdown: ShutdownConfig,
+    pub oidc_issuer_url: String,
+    pub oidc_client_id: String,
+    pub oidc_client_secret: SecretString,
+    pub oidc_code_ttl: Duration,
+    pub oidc_token_ttl: Duration,
+    pub oidc_signing_key_file: String,
+    pub wecom_corp_id: String,
+    pub wecom_agent_id: String,
+    pub wecom_secret: SecretString,
+    pub wecom_email_domain: String,
+    pub wecom_login_scope: String,
+    pub runtime: Option<BridgeRuntimeConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -239,7 +269,12 @@ pub struct OrchConfig {
     pub netbird_api_token: SecretString,
     pub keycloak_admin: Option<KeycloakAdminConfig>,
     pub identity_source_enabled: bool,
+    pub identity_source_mode: IdentitySourceMode,
     pub identity_source: Option<IdentitySourceConfig>,
+    pub identity_source_credential_seed: Option<SecretString>,
+    pub identity_source_bridge_token: Option<SecretString>,
+    pub identity_source_dingtalk_issuer: Option<String>,
+    pub identity_source_wecom_issuer: Option<String>,
     pub auto_approve_initial_enabled: bool,
     pub identity_sync_interval: Duration,
     pub audit_poll_interval: Duration,
@@ -274,6 +309,12 @@ pub struct KeycloakAdminConfig {
     pub client_secret: SecretString,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentitySourceMode {
+    Fixed,
+    Console,
+}
+
 #[derive(Debug, Clone)]
 pub struct IdentitySourceConfig {
     pub provider: IdentitySourceProvider,
@@ -290,12 +331,14 @@ impl IdentitySourceConfig {
 #[derive(Debug, Clone)]
 pub enum IdentitySourceProvider {
     Dingtalk(DingTalkIdentitySourceConfig),
+    Wecom(WeComIdentitySourceConfig),
 }
 
 impl IdentitySourceProvider {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Dingtalk(_) => IDENTITY_SOURCE_PROVIDER_DINGTALK,
+            Self::Wecom(_) => IDENTITY_SOURCE_PROVIDER_WECOM,
         }
     }
 }
@@ -309,6 +352,14 @@ pub struct DingTalkIdentitySourceConfig {
     pub fetch_user_detail: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct WeComIdentitySourceConfig {
+    pub corp_id: String,
+    pub agent_id: String,
+    pub secret: SecretString,
+    pub department_ids: Vec<String>,
+}
+
 impl OrchConfig {
     /// Loads orch configuration from environment variables.
     ///
@@ -316,8 +367,15 @@ impl OrchConfig {
     ///
     /// Returns [`ConfigError`] when the bind address or shutdown settings are invalid.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let identity_source_enabled: bool = parse("WARP_IDENTITY_SOURCE_ENABLED", "false")?;
-        let identity_source = identity_source_config(identity_source_enabled)?;
+        let IdentitySourceSettings {
+            enabled: identity_source_enabled,
+            mode: identity_source_mode,
+            source: identity_source,
+            credential_seed: identity_source_credential_seed,
+            bridge_token: identity_source_bridge_token,
+            dingtalk_issuer: identity_source_dingtalk_issuer,
+            wecom_issuer: identity_source_wecom_issuer,
+        } = identity_source_settings()?;
         let observability = if parse_bool("WARP_OBSERVABILITY_ENABLED", false)? {
             Some(ObservabilityConfig {
                 netbird_metrics_url: value("WARP_NETBIRD_METRICS_URL", DEFAULT_NETBIRD_METRICS_URL),
@@ -342,7 +400,12 @@ impl OrchConfig {
             netbird_api_token: SecretString::from(required("WARP_NETBIRD_API_TOKEN")?),
             keycloak_admin: keycloak_config()?,
             identity_source_enabled,
+            identity_source_mode,
             identity_source,
+            identity_source_credential_seed,
+            identity_source_bridge_token,
+            identity_source_dingtalk_issuer,
+            identity_source_wecom_issuer,
             auto_approve_initial_enabled: parse("WARP_AUTO_APPROVE_INITIAL_ENABLED", "false")?,
             identity_sync_interval: parse_duration(
                 "WARP_IDENTITY_SYNC_INTERVAL_SECONDS",
@@ -494,8 +557,32 @@ impl SshCaConfig {
     }
 }
 
+fn bridge_runtime_config() -> Result<Option<BridgeRuntimeConfig>, ConfigError> {
+    let orch_url = optional("WARP_ORCH_INTERNAL_URL");
+    let token = optional("WARP_IDENTITY_BRIDGE_TOKEN");
+    match (orch_url, token) {
+        (None, None) => Ok(None),
+        (Some(orch_url), Some(token)) => {
+            Ok(Some(BridgeRuntimeConfig { orch_url, token: SecretString::from(token) }))
+        }
+        (Some(_), None) => Err(ConfigError::Missing("WARP_IDENTITY_BRIDGE_TOKEN")),
+        (None, Some(_)) => Err(ConfigError::Missing("WARP_ORCH_INTERNAL_URL")),
+    }
+}
+
 impl DingTalkBridgeConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
+        let runtime = bridge_runtime_config()?;
+        let (dingtalk_client_id, dingtalk_client_secret) = match &runtime {
+            Some(_) => (
+                value("DINGTALK_CLIENT_ID", ""),
+                SecretString::from(value("DINGTALK_CLIENT_SECRET", "")),
+            ),
+            None => (
+                required("DINGTALK_CLIENT_ID")?,
+                SecretString::from(required("DINGTALK_CLIENT_SECRET")?),
+            ),
+        };
         Ok(Self {
             bind_addr: parse("WARP_DINGTALK_BRIDGE_BIND_ADDR", DEFAULT_DINGTALK_BRIDGE_BIND_ADDR)?,
             shutdown: shutdown_config_from_env()?,
@@ -508,13 +595,53 @@ impl DingTalkBridgeConfig {
                 DEFAULT_OIDC_TOKEN_TTL_SECONDS,
             )?,
             oidc_signing_key_file: required("OIDC_SIGNING_KEY_FILE")?,
-            dingtalk_client_id: required("DINGTALK_CLIENT_ID")?,
-            dingtalk_client_secret: SecretString::from(required("DINGTALK_CLIENT_SECRET")?),
+            dingtalk_client_id,
+            dingtalk_client_secret,
             dingtalk_dept_ids: match value("DINGTALK_DEPT_IDS", "") {
                 raw if raw.trim().is_empty() => Vec::new(),
                 raw => parse_csv_list("DINGTALK_DEPT_IDS", &raw)?,
             },
             dingtalk_login_scope: value("DINGTALK_LOGIN_SCOPE", DEFAULT_DINGTALK_LOGIN_SCOPE),
+            runtime,
+        })
+    }
+}
+
+impl WeComBridgeConfig {
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let runtime = bridge_runtime_config()?;
+        let (wecom_corp_id, wecom_agent_id, wecom_secret, wecom_email_domain) = match &runtime {
+            Some(_) => (
+                value("WECOM_CORP_ID", ""),
+                value("WECOM_AGENT_ID", ""),
+                SecretString::from(value("WECOM_SECRET", "")),
+                value("WECOM_EMAIL_DOMAIN", ""),
+            ),
+            None => (
+                required("WECOM_CORP_ID")?,
+                required("WECOM_AGENT_ID")?,
+                SecretString::from(required("WECOM_SECRET")?),
+                required("WECOM_EMAIL_DOMAIN")?.to_lowercase(),
+            ),
+        };
+        Ok(Self {
+            bind_addr: parse("WARP_WECOM_BRIDGE_BIND_ADDR", DEFAULT_WECOM_BRIDGE_BIND_ADDR)?,
+            shutdown: shutdown_config_from_env()?,
+            oidc_issuer_url: required("OIDC_ISSUER_URL")?,
+            oidc_client_id: value("OIDC_CLIENT_ID", DEFAULT_WECOM_OIDC_CLIENT_ID),
+            oidc_client_secret: SecretString::from(required("OIDC_CLIENT_SECRET")?),
+            oidc_code_ttl: parse_duration("OIDC_CODE_TTL_SECONDS", DEFAULT_OIDC_CODE_TTL_SECONDS)?,
+            oidc_token_ttl: parse_duration(
+                "OIDC_TOKEN_TTL_SECONDS",
+                DEFAULT_OIDC_TOKEN_TTL_SECONDS,
+            )?,
+            oidc_signing_key_file: required("OIDC_SIGNING_KEY_FILE")?,
+            wecom_corp_id,
+            wecom_agent_id,
+            wecom_secret,
+            wecom_email_domain,
+            wecom_login_scope: value("WECOM_LOGIN_SCOPE", DEFAULT_WECOM_LOGIN_SCOPE),
+            runtime,
         })
     }
 }
@@ -720,6 +847,64 @@ fn build_keycloak_config(
     }))
 }
 
+struct IdentitySourceSettings {
+    enabled: bool,
+    mode: IdentitySourceMode,
+    source: Option<IdentitySourceConfig>,
+    credential_seed: Option<SecretString>,
+    bridge_token: Option<SecretString>,
+    dingtalk_issuer: Option<String>,
+    wecom_issuer: Option<String>,
+}
+
+fn identity_source_settings() -> Result<IdentitySourceSettings, ConfigError> {
+    let enabled: bool = parse("WARP_IDENTITY_SOURCE_ENABLED", "false")?;
+    let mode = identity_source_mode()?;
+    if mode == IdentitySourceMode::Console && !enabled {
+        return Err(ConfigError::Invalid {
+            name: "WARP_IDENTITY_SOURCE_ENABLED",
+            value: "false".to_owned(),
+        });
+    }
+    let source = match mode {
+        IdentitySourceMode::Console => None,
+        IdentitySourceMode::Fixed => identity_source_config(enabled)?,
+    };
+    let credential_seed = optional("WARP_IDENTITY_SOURCE_CREDENTIAL_SEED").map(SecretString::from);
+    let bridge_token = optional("WARP_IDENTITY_BRIDGE_TOKEN").map(SecretString::from);
+    if mode == IdentitySourceMode::Console {
+        if credential_seed.is_none() {
+            return Err(ConfigError::Missing("WARP_IDENTITY_SOURCE_CREDENTIAL_SEED"));
+        }
+        if bridge_token.is_none() {
+            return Err(ConfigError::Missing("WARP_IDENTITY_BRIDGE_TOKEN"));
+        }
+    }
+    Ok(IdentitySourceSettings {
+        enabled,
+        mode,
+        source,
+        credential_seed,
+        bridge_token,
+        dingtalk_issuer: optional("WARP_IDENTITY_SOURCE_DINGTALK_ISSUER"),
+        wecom_issuer: optional("WARP_IDENTITY_SOURCE_WECOM_ISSUER"),
+    })
+}
+
+fn identity_source_mode() -> Result<IdentitySourceMode, ConfigError> {
+    parse_identity_source_mode_value(&value("WARP_IDENTITY_SOURCE_MODE", "fixed"))
+}
+
+fn parse_identity_source_mode_value(raw: &str) -> Result<IdentitySourceMode, ConfigError> {
+    match raw {
+        "fixed" => Ok(IdentitySourceMode::Fixed),
+        "console" => Ok(IdentitySourceMode::Console),
+        other => {
+            Err(ConfigError::Invalid { name: "WARP_IDENTITY_SOURCE_MODE", value: other.to_owned() })
+        }
+    }
+}
+
 fn identity_source_config(enabled: bool) -> Result<Option<IdentitySourceConfig>, ConfigError> {
     build_identity_source_config(
         enabled,
@@ -732,6 +917,12 @@ fn identity_source_config(enabled: bool) -> Result<Option<IdentitySourceConfig>,
             dingtalk_corp_id: optional("WARP_IDENTITY_SOURCE_DINGTALK_CORP_ID"),
             dingtalk_department_ids: optional("WARP_IDENTITY_SOURCE_DINGTALK_DEPT_IDS"),
             dingtalk_fetch_user_detail: optional("WARP_IDENTITY_SOURCE_DINGTALK_FETCH_USER_DETAIL"),
+            wecom_group_root: optional("WARP_IDENTITY_SOURCE_WECOM_GROUP_ROOT"),
+            wecom_email_domain: optional("WARP_IDENTITY_SOURCE_WECOM_EMAIL_DOMAIN"),
+            wecom_corp_id: optional("WARP_IDENTITY_SOURCE_WECOM_CORP_ID"),
+            wecom_agent_id: optional("WARP_IDENTITY_SOURCE_WECOM_AGENT_ID"),
+            wecom_secret: optional("WARP_IDENTITY_SOURCE_WECOM_SECRET"),
+            wecom_department_ids: optional("WARP_IDENTITY_SOURCE_WECOM_DEPT_IDS"),
         },
     )
 }
@@ -746,6 +937,12 @@ struct IdentitySourceEnv {
     dingtalk_corp_id: Option<String>,
     dingtalk_department_ids: Option<String>,
     dingtalk_fetch_user_detail: Option<String>,
+    wecom_group_root: Option<String>,
+    wecom_email_domain: Option<String>,
+    wecom_corp_id: Option<String>,
+    wecom_agent_id: Option<String>,
+    wecom_secret: Option<String>,
+    wecom_department_ids: Option<String>,
 }
 
 fn build_identity_source_config(
@@ -793,8 +990,45 @@ fn assemble_identity_source(env: IdentitySourceEnv) -> Result<IdentitySourceConf
                     )?,
                     fetch_user_detail,
                 }),
-                group_root: normalize_group_root(&group_root)?,
+                group_root: normalize_group_root(&group_root, "WARP_IDENTITY_SOURCE_GROUP_ROOT")?,
                 email_domain,
+            })
+        }
+        IDENTITY_SOURCE_PROVIDER_WECOM => {
+            let corp_id = env
+                .wecom_corp_id
+                .ok_or(ConfigError::Missing("WARP_IDENTITY_SOURCE_WECOM_CORP_ID"))?;
+            let agent_id = env
+                .wecom_agent_id
+                .ok_or(ConfigError::Missing("WARP_IDENTITY_SOURCE_WECOM_AGENT_ID"))?;
+            let secret = env
+                .wecom_secret
+                .ok_or(ConfigError::Missing("WARP_IDENTITY_SOURCE_WECOM_SECRET"))?;
+            let department_ids = env
+                .wecom_department_ids
+                .ok_or(ConfigError::Missing("WARP_IDENTITY_SOURCE_WECOM_DEPT_IDS"))?;
+            let group_root = env
+                .wecom_group_root
+                .unwrap_or_else(|| format!("/{IDENTITY_SOURCE_PROVIDER_WECOM}"));
+            let email_domain = env
+                .wecom_email_domain
+                .ok_or(ConfigError::Missing("WARP_IDENTITY_SOURCE_WECOM_EMAIL_DOMAIN"))?
+                .to_lowercase();
+            Ok(IdentitySourceConfig {
+                provider: IdentitySourceProvider::Wecom(WeComIdentitySourceConfig {
+                    corp_id,
+                    agent_id,
+                    secret: SecretString::from(secret),
+                    department_ids: parse_csv_list(
+                        "WARP_IDENTITY_SOURCE_WECOM_DEPT_IDS",
+                        &department_ids,
+                    )?,
+                }),
+                group_root: normalize_group_root(
+                    &group_root,
+                    "WARP_IDENTITY_SOURCE_WECOM_GROUP_ROOT",
+                )?,
+                email_domain: Some(email_domain),
             })
         }
         other => Err(ConfigError::Invalid {
@@ -804,7 +1038,7 @@ fn assemble_identity_source(env: IdentitySourceEnv) -> Result<IdentitySourceConf
     }
 }
 
-fn normalize_group_root(raw: &str) -> Result<String, ConfigError> {
+fn normalize_group_root(raw: &str, name: &'static str) -> Result<String, ConfigError> {
     let trimmed = raw.trim();
     let valid = trimmed.starts_with('/')
         && trimmed.len() > 1
@@ -813,7 +1047,7 @@ fn normalize_group_root(raw: &str) -> Result<String, ConfigError> {
     if valid {
         Ok(trimmed.to_owned())
     } else {
-        Err(ConfigError::Invalid { name: "WARP_IDENTITY_SOURCE_GROUP_ROOT", value: raw.to_owned() })
+        Err(ConfigError::Invalid { name, value: raw.to_owned() })
     }
 }
 
@@ -1144,6 +1378,29 @@ mod tests {
             .expect("identity source is configured");
         match config.provider {
             IdentitySourceProvider::Dingtalk(provider) => provider,
+            IdentitySourceProvider::Wecom(_) => panic!("expected dingtalk config"),
+        }
+    }
+
+    fn wecom_env() -> IdentitySourceEnv {
+        IdentitySourceEnv {
+            provider: Some(IDENTITY_SOURCE_PROVIDER_WECOM.to_owned()),
+            wecom_corp_id: Some("corp-id".to_owned()),
+            wecom_agent_id: Some("agent-id".to_owned()),
+            wecom_secret: Some("secret".to_owned()),
+            wecom_department_ids: Some("1, 2".to_owned()),
+            wecom_email_domain: Some("Example.COM".to_owned()),
+            ..IdentitySourceEnv::default()
+        }
+    }
+
+    fn wecom_config(enabled: bool, env: IdentitySourceEnv) -> WeComIdentitySourceConfig {
+        let config = build_identity_source_config(enabled, env)
+            .expect("valid identity source config")
+            .expect("identity source is configured");
+        match config.provider {
+            IdentitySourceProvider::Wecom(provider) => provider,
+            IdentitySourceProvider::Dingtalk(_) => panic!("expected wecom config"),
         }
     }
 
@@ -1266,6 +1523,98 @@ mod tests {
                 "value must be rejected: {value}"
             );
         }
+    }
+
+    #[test]
+    fn wecom_block_requires_its_whole_block() {
+        for (env, missing) in [
+            (
+                IdentitySourceEnv { wecom_corp_id: None, ..wecom_env() },
+                "WARP_IDENTITY_SOURCE_WECOM_CORP_ID",
+            ),
+            (
+                IdentitySourceEnv { wecom_agent_id: None, ..wecom_env() },
+                "WARP_IDENTITY_SOURCE_WECOM_AGENT_ID",
+            ),
+            (
+                IdentitySourceEnv { wecom_secret: None, ..wecom_env() },
+                "WARP_IDENTITY_SOURCE_WECOM_SECRET",
+            ),
+            (
+                IdentitySourceEnv { wecom_department_ids: None, ..wecom_env() },
+                "WARP_IDENTITY_SOURCE_WECOM_DEPT_IDS",
+            ),
+            (
+                IdentitySourceEnv { wecom_email_domain: None, ..wecom_env() },
+                "WARP_IDENTITY_SOURCE_WECOM_EMAIL_DOMAIN",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    build_identity_source_config(true, env),
+                    Err(ConfigError::Missing(name)) if name == missing
+                ),
+                "missing variable must be named: {missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn wecom_block_defaults_group_root_and_lowercases_the_email_domain() {
+        let provider = wecom_config(true, wecom_env());
+        assert_eq!(provider.corp_id, "corp-id");
+        assert_eq!(provider.agent_id, "agent-id");
+        assert_eq!(provider.department_ids, vec!["1", "2"]);
+
+        let config = build_identity_source_config(true, wecom_env())
+            .expect("valid identity source config")
+            .expect("identity source is configured");
+        assert_eq!(config.provider_name(), IDENTITY_SOURCE_PROVIDER_WECOM);
+        assert_eq!(config.group_root, "/wecom");
+        assert_eq!(config.email_domain.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn wecom_does_not_fall_back_to_the_dingtalk_email_domain() {
+        let env = IdentitySourceEnv {
+            wecom_email_domain: None,
+            email_domain: Some("example.com".to_owned()),
+            ..wecom_env()
+        };
+        assert!(matches!(
+            build_identity_source_config(true, env),
+            Err(ConfigError::Missing("WARP_IDENTITY_SOURCE_WECOM_EMAIL_DOMAIN"))
+        ));
+    }
+
+    #[test]
+    fn wecom_group_root_must_be_an_absolute_non_root_path() {
+        for value in ["wecom", "/wecom/", "/", "/wecom//team"] {
+            let env = IdentitySourceEnv { wecom_group_root: Some(value.to_owned()), ..wecom_env() };
+            assert!(
+                matches!(
+                    build_identity_source_config(true, env),
+                    Err(ConfigError::Invalid { name: "WARP_IDENTITY_SOURCE_WECOM_GROUP_ROOT", .. })
+                ),
+                "value must be rejected: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_source_mode_accepts_fixed_and_console_only() {
+        assert_eq!(
+            parse_identity_source_mode_value("fixed").expect("fixed"),
+            IdentitySourceMode::Fixed
+        );
+        assert_eq!(
+            parse_identity_source_mode_value("console").expect("console"),
+            IdentitySourceMode::Console
+        );
+        assert!(matches!(
+            parse_identity_source_mode_value("switching"),
+            Err(ConfigError::Invalid { name: "WARP_IDENTITY_SOURCE_MODE", .. })
+        ));
     }
 
     #[test]
