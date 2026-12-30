@@ -7,6 +7,7 @@ name: Windows GlobalSign signing (Azure Key Vault)
 # 且 Entra 联合凭据需临时覆盖触发本 workflow 的分支主体（flexible 表达式
 # claims['sub'] matches 'repo:dayu-sec@267215319/warp-ztna-client@1415293161:ref:refs/heads/feat/globalsign-azure-signing'），
 # 测试绿后删除该凭据，正式只留 client-v* tag 那条。
+# test trigger: azure/* allowed, vars configured
 on:
   workflow_dispatch:
   # workflow_dispatch 只对默认分支上存在的 workflow 开放；合并进 main 前
