@@ -4,6 +4,10 @@
 指纹 FC3EC213AF5FDCBA2FF9B42B3E8DEBBAED0028B0，有效期至 2027-12-30），私钥在
 Azure Key Vault `dayu-codesigning` Premium HSM（证书名 codesigning4096，不可导出）。
 
+仓库 vars 与 Entra 联合凭据配在公开镜像仓 `dayu-sec/warp-ztna-client`；流水线源文件在
+`deploy/client-ci/workflows/release-client.yml` 与 `signing-azure.yml`，由 `Mirror client`
+组装进公开仓 `.github/workflows/`；本文件同步为公开仓 `docs/code-signing.md`。
+
 ## 触发
 推 `client-v*` tag 且仓库 vars `ENABLE_CODE_SIGNING=true` 时，release-client.yml
 的 windows job 自动签名：OIDC 登录 Azure → Tauri signCommand 签 app exe 与 MSI →
