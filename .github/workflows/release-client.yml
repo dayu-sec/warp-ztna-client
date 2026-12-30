@@ -215,13 +215,28 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $expected = 'FC3EC213AF5FDCBA2FF9B42B3E8DEBBAED0028B0'
-          $files = @('target/release/warp-ztna-app.exe') + @(Get-ChildItem target/release/bundle/msi/*.msi | ForEach-Object FullName)
-          foreach ($f in $files) {
+          # 注意：Tauri signCommand 签的是打包 staging 副本，target/release 下的
+          # 原始 exe 未签，不能拿它验。验最终 MSI，并解包验内含的 app exe。
+          function Assert-Signed($f) {
             $sig = Get-AuthenticodeSignature -FilePath $f
             if ($sig.Status -ne 'Valid') { throw "$f : signature status $($sig.Status)" }
+            if (-not $sig.SignerCertificate) { throw "$f : missing signer certificate" }
             if ($sig.SignerCertificate.Thumbprint -ne $expected) { throw "$f : unexpected signer $($sig.SignerCertificate.Thumbprint)" }
             if (-not $sig.TimeStamperCertificate) { throw "$f : missing timestamp" }
             "OK: $f -> $($sig.SignerCertificate.Subject)"
+          }
+          $msis = @(Get-ChildItem target/release/bundle/msi/*.msi | ForEach-Object FullName)
+          if ($msis.Count -eq 0) { throw 'no MSI found under target/release/bundle/msi' }
+          foreach ($msi in $msis) {
+            Assert-Signed $msi
+            $extract = Join-Path $env:RUNNER_TEMP ('msi-extract-' + [IO.Path]::GetFileNameWithoutExtension($msi))
+            if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
+            New-Item -ItemType Directory -Path $extract | Out-Null
+            $p = Start-Process msiexec.exe -ArgumentList @('/a', "`"$msi`"", '/qn', "TARGETDIR=`"$extract`"") -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "msiexec /a failed for $msi (exit $($p.ExitCode))" }
+            $appExe = @(Get-ChildItem $extract -Recurse -Filter 'warp-ztna-app.exe' | ForEach-Object FullName)
+            if ($appExe.Count -eq 0) { throw "warp-ztna-app.exe not found inside $msi" }
+            foreach ($exe in $appExe) { Assert-Signed $exe }
           }
       - name: Verify GUI subsystem
         shell: pwsh
