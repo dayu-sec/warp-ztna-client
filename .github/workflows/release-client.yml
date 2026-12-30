@@ -180,6 +180,16 @@ jobs:
         run: |
           dotnet tool install --global AzureSignTool
           if ($LASTEXITCODE -ne 0) { throw "AzureSignTool install failed" }
+          # 复制到 workspace 根并导出正斜杠 Windows 路径：bash 步骤里 $HOME
+          # 是 /c/Users/... 的 POSIX 路径，Tauri 以 Windows 方式启动 signCommand
+          # 会报 os error 3（2026-12-30 测试运行 #3）；正斜杠路径 Windows 可
+          # 直接执行，且进 JSON 无需反斜杠转义。
+          $src = Join-Path $env:USERPROFILE '.dotnet\tools\AzureSignTool.exe'
+          if (-not (Test-Path $src)) { throw "AzureSignTool not found: $src" }
+          Copy-Item $src (Join-Path $env:GITHUB_WORKSPACE 'AzureSignTool.exe')
+          $tool = (Join-Path $env:GITHUB_WORKSPACE 'AzureSignTool.exe') -replace '\\', '/'
+          "AZURE_SIGN_TOOL=$tool" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "AZURE_SIGN_TOOL=$tool"
       - run: |
           set -eu
           cd agent/warp-ztna-app
@@ -189,7 +199,10 @@ jobs:
             # %1 是 Tauri 替换的待签文件路径；-kvm 用 azure/login 的会话。
             # 只签自家 app exe 与 MSI；MSI 内的 netbird.exe/wintun.dll 是
             # 上游已签名产物，不重签（重签会替换上游签名主体）。
-            SIGN_CMD="$HOME/.dotnet/tools/AzureSignTool.exe sign -fd sha256 -tr http://timestamp.globalsign.com/tsa/advanced -td sha256 -kvu https://dayu-codesigning.vault.azure.net -kvc codesigning4096 -kvm %1"
+            # AZURE_SIGN_TOOL 是 Install 步骤导出的正斜杠 Windows 绝对路径
+            # （workspace 根的 AzureSignTool.exe），不要用 $HOME 拼 POSIX 路径。
+            test -f "$AZURE_SIGN_TOOL" || { echo "AzureSignTool missing: $AZURE_SIGN_TOOL" >&2; exit 1; }
+            SIGN_CMD="$AZURE_SIGN_TOOL sign -fd sha256 -tr http://timestamp.globalsign.com/tsa/advanced -td sha256 -kvu https://dayu-codesigning.vault.azure.net -kvc codesigning4096 -kvm %1"
             pnpm exec tauri build --features custom-protocol --bundles msi \
               --config "{\"bundle\":{\"windows\":{\"signCommand\":\"$SIGN_CMD\"}}}"
           else
