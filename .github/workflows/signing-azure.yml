@@ -8,6 +8,7 @@ name: Windows GlobalSign signing (Azure Key Vault)
 # claims['sub'] matches 'repo:dayu-sec@267215319/warp-ztna-client@1415293161:ref:refs/heads/feat/globalsign-azure-signing'），
 # 测试绿后删除该凭据，正式只留 client-v* tag 那条。
 # test trigger: azure/* allowed, vars configured
+# test trigger 2: client id fixed
 on:
   workflow_dispatch:
   # workflow_dispatch 只对默认分支上存在的 workflow 开放；合并进 main 前
