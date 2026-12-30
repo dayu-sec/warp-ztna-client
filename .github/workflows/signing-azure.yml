@@ -9,14 +9,6 @@ name: Windows GlobalSign signing (Azure Key Vault)
 # 测试绿后删除该凭据，正式只留 client-v* tag 那条。
 on:
   workflow_dispatch:
-  # workflow_dispatch 只对默认分支上存在的 workflow 开放；合并进 main 前
-  # 用分支 push 触发测试，合并后删掉这段 push 触发。
-  push:
-    branches:
-      - feat/globalsign-azure-signing
-    paths:
-      - .github/workflows/signing-azure.yml
-      - .github/workflows/release-client.yml
 
 permissions:
   contents: read
