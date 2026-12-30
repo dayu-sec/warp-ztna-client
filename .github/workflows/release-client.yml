@@ -126,6 +126,10 @@ jobs:
   windows:
     needs: archives
     runs-on: windows-latest
+    permissions:
+      contents: read
+      # OIDC 登录 Azure 签名用；只给 windows job，其他平台不拿这个权限。
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -154,11 +158,58 @@ jobs:
           echo "TAURI_WINTUN_DLL=$(cygpath -w "$PWD/build/engine/wintun.dll")" >> "$GITHUB_ENV"
           echo "TAURI_WINTUN_LICENSE=$(cygpath -w "$PWD/build/engine/wintun-LICENSE.txt")" >> "$GITHUB_ENV"
         shell: bash
+      # Windows 代码签名：GlobalSign OV 私钥在 Azure Key Vault Premium HSM，
+      # CI 用 OIDC 联合凭据登录（无 client secret），Tauri signCommand 在打包
+      # 时签 app exe 与 MSI（顺序由 Tauri 保证：先签 exe 再装进 MSI、MSI 打完
+      # 再签）。开关 vars.ENABLE_CODE_SIGNING；关时走原未签名流程。
+      # 联合凭据必须是 flexible 声明匹配表达式（普通主体精确匹配，tag 通配
+      # 不生效——wist-agentd 2026-12-29 踩过 AADSTS700213）：
+      # claims['sub'] matches 'repo:dayu-sec@267215319/warp-ztna-client@1415293161:ref:refs/tags/client-v*'
+      - name: Azure login (OIDC, code signing)
+        if: vars.ENABLE_CODE_SIGNING == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          # 签名身份只有 Key Vault 数据面权限、无订阅角色；不加这行会报
+          # No subscriptions found（wist-agentd 已验证）。
+          allow-no-subscriptions: true
+      - name: Install AzureSignTool
+        if: vars.ENABLE_CODE_SIGNING == 'true'
+        shell: pwsh
+        run: |
+          dotnet tool install --global AzureSignTool
+          if ($LASTEXITCODE -ne 0) { throw "AzureSignTool install failed" }
       - run: |
           set -eu
           cd agent/warp-ztna-app
-          pnpm exec tauri build --features custom-protocol --bundles msi
+          if [ "${{ vars.ENABLE_CODE_SIGNING }}" = "true" ]; then
+            # signCommand 只经 CI 注入，不写进 tauri.windows.conf.json：
+            # 本地构建没有 Azure 登录态，写死会让本地打包直接失败。
+            # %1 是 Tauri 替换的待签文件路径；-kvm 用 azure/login 的会话。
+            # 只签自家 app exe 与 MSI；MSI 内的 netbird.exe/wintun.dll 是
+            # 上游已签名产物，不重签（重签会替换上游签名主体）。
+            SIGN_CMD="$HOME/.dotnet/tools/AzureSignTool.exe sign -fd sha256 -tr http://timestamp.globalsign.com/tsa/advanced -td sha256 -kvu https://dayu-codesigning.vault.azure.net -kvc codesigning4096 -kvm %1"
+            pnpm exec tauri build --features custom-protocol --bundles msi \
+              --config "{\"bundle\":{\"windows\":{\"signCommand\":\"$SIGN_CMD\"}}}"
+          else
+            pnpm exec tauri build --features custom-protocol --bundles msi
+          fi
         shell: bash
+      - name: Verify signatures (windows)
+        if: vars.ENABLE_CODE_SIGNING == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = 'FC3EC213AF5FDCBA2FF9B42B3E8DEBBAED0028B0'
+          $files = @('target/release/warp-ztna-app.exe') + @(Get-ChildItem target/release/bundle/msi/*.msi | ForEach-Object FullName)
+          foreach ($f in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $f
+            if ($sig.Status -ne 'Valid') { throw "$f : signature status $($sig.Status)" }
+            if ($sig.SignerCertificate.Thumbprint -ne $expected) { throw "$f : unexpected signer $($sig.SignerCertificate.Thumbprint)" }
+            if (-not $sig.TimeStamperCertificate) { throw "$f : missing timestamp" }
+            "OK: $f -> $($sig.SignerCertificate.Subject)"
+          }
       - name: Verify GUI subsystem
         shell: pwsh
         run: |

@@ -1,0 +1,113 @@
+name: Windows GlobalSign signing (Azure Key Vault)
+
+# 真证书签名测试：只跑 archives + windows 两 job，签 app exe + MSI 并验签，
+# 只上传 artifact，不建 Release。正式签名在 release-client.yml（client-v* tag）。
+#
+# 前置：仓库 vars ENABLE_CODE_SIGNING=true、AZURE_CLIENT_ID、AZURE_TENANT_ID；
+# 且 Entra 联合凭据需临时覆盖触发本 workflow 的分支主体（flexible 表达式
+# claims['sub'] matches 'repo:dayu-sec@267215319/warp-ztna-client@1415293161:ref:refs/heads/feat/globalsign-azure-signing'），
+# 测试绿后删除该凭据，正式只留 client-v* tag 那条。
+on:
+  workflow_dispatch:
+  # workflow_dispatch 只对默认分支上存在的 workflow 开放；合并进 main 前
+  # 用分支 push 触发测试，合并后删掉这段 push 触发。
+  push:
+    branches:
+      - feat/globalsign-azure-signing
+    paths:
+      - .github/workflows/signing-azure.yml
+      - .github/workflows/release-client.yml
+
+permissions:
+  contents: read
+
+jobs:
+  archives:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -eu
+          mkdir -p dist/netbird-upstream
+          version="$(tr -d '[:space:]' < agent/warp-ztna/NETBIRD_VERSION)"
+          for pair in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
+            os="${pair%%_*}"; arch="${pair#*_}"
+            curl -fsSL -o "dist/netbird-upstream/netbird_${version}_${os}_${arch}.tar.gz" \
+              "https://github.com/netbirdio/netbird/releases/download/v${version}/netbird_${version}_${os}_${arch}.tar.gz"
+          done
+      - run: |
+          set -eu
+          version="$(tr -d '[:space:]' < agent/warp-ztna/WINTUN_VERSION)"
+          expected="$(tr -d '[:space:]' < agent/warp-ztna/WINTUN_SHA256)"
+          curl -fsSL -o dist/wintun.zip "https://pkgs.netbird.io/wintun/wintun-${version}.zip"
+          echo "${expected}  dist/wintun.zip" | sha256sum -c -
+      - run: sh agent/warp-ztna/build-archives.sh --upstream dist/netbird-upstream --wintun-zip dist/wintun.zip --out dist/client-archives
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-archives
+          path: dist/client-archives
+
+  windows:
+    needs: archives
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: client-archives
+          path: dist/client-archives
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - run: pnpm install --frozen-lockfile
+      - run: |
+          set -eu
+          v="$(tr -d '[:space:]' < agent/warp-ztna/VERSION)"
+          mkdir -p build/engine
+          tar -xzf "dist/client-archives/warp-ztna_${v}_windows_amd64.tar.gz" -C build/engine
+          echo "TAURI_ENGINE_EXE=$(cygpath -w "$PWD/build/engine/netbird.exe")" >> "$GITHUB_ENV"
+          echo "TAURI_WINTUN_DLL=$(cygpath -w "$PWD/build/engine/wintun.dll")" >> "$GITHUB_ENV"
+          echo "TAURI_WINTUN_LICENSE=$(cygpath -w "$PWD/build/engine/wintun-LICENSE.txt")" >> "$GITHUB_ENV"
+        shell: bash
+      - name: Azure login (OIDC, code signing)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Install AzureSignTool
+        shell: pwsh
+        run: dotnet tool install --global AzureSignTool
+      - run: |
+          set -eu
+          cd agent/warp-ztna-app
+          SIGN_CMD="$HOME/.dotnet/tools/AzureSignTool.exe sign -fd sha256 -tr http://timestamp.globalsign.com/tsa/advanced -td sha256 -kvu https://dayu-codesigning.vault.azure.net -kvc codesigning4096 -kvm %1"
+          pnpm exec tauri build --features custom-protocol --bundles msi \
+            --config "{\"bundle\":{\"windows\":{\"signCommand\":\"$SIGN_CMD\"}}}"
+        shell: bash
+      - name: Verify signatures (windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = 'FC3EC213AF5FDCBA2FF9B42B3E8DEBBAED0028B0'
+          $files = @('target/release/warp-ztna-app.exe') + @(Get-ChildItem target/release/bundle/msi/*.msi | ForEach-Object FullName)
+          foreach ($f in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $f
+            if ($sig.Status -ne 'Valid') { throw "$f : signature status $($sig.Status)" }
+            if ($sig.SignerCertificate.Thumbprint -ne $expected) { throw "$f : unexpected signer $($sig.SignerCertificate.Thumbprint)" }
+            if (-not $sig.TimeStamperCertificate) { throw "$f : missing timestamp" }
+            "OK: $f -> $($sig.SignerCertificate.Subject)"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-windows-signed
+          path: target/release/bundle/msi/*.msi
